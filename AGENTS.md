@@ -21,6 +21,13 @@ whole, which is deliberate. When editing the proxy, check both response shapes: 
 answers `tools/list` as JSON *or* as `text/event-stream`, and `filter_tools_body` handles
 each separately.
 
+One exception to pass-through: the proxy serves `canvas_files_fetch` itself (only while
+it is allowlisted). It runs `canvas files get` and `canvas files download` into a private
+temp dir and returns the bytes as MCP content — PDFs and documents as an embedded `blob`
+resource, images as `image` content — because `canvas_files_download` only writes onto
+this machine's disk. It cannot be batched, and file IDs must be numeric.
+`VERIFY_FETCH_FILE_ID=<id> ./verify-local.sh` adds a check for it.
+
 The listener binds `127.0.0.1` only. The public edge is a Cloudflare Access application
 configured by hand in the dashboard; nothing in this repo provisions it, so a change here
 cannot be assumed to reach production.

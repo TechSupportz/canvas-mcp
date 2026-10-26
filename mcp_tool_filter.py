@@ -4,23 +4,30 @@
 The proxy filters tools/list responses and rejects tools/call requests for tools
 that are not advertised. All other MCP traffic, including session headers and
 long-lived SSE requests, is passed through unchanged.
+
+It also serves one tool of its own, canvas_files_fetch, which returns a Canvas
+file's bytes to the MCP client. Canvas's canvas_files_download only writes the
+file onto this machine's disk, which a remote client can never see.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import http.client
 import json
 from pathlib import Path
+import re
 import signal
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Callable
 
 
 HOP_BY_HOP_HEADERS = {
@@ -33,6 +40,31 @@ HOP_BY_HOP_HEADERS = {
     "transfer-encoding",
     "upgrade",
 }
+
+FETCH_TOOL = "canvas_files_fetch"
+FETCH_TOOL_DEFINITION = {
+    "name": FETCH_TOOL,
+    "description": (
+        "Fetch a Canvas file and return its contents to the client: images as image "
+        "content, everything else (PDFs, documents) as an embedded binary resource. "
+        "Get file IDs from canvas_files_list."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "file_id": {
+                "type": ["integer", "string"],
+                "description": "Canvas file ID, e.g. 10478208",
+            }
+        },
+        "required": ["file_id"],
+    },
+    "annotations": {"readOnlyHint": True},
+}
+DEFAULT_MAX_FETCH_BYTES = 20 * 1024 * 1024
+CANVAS_TIMEOUT_SECONDS = 120
+
+Runner = Callable[..., subprocess.CompletedProcess]
 
 
 def load_allowlist(path: Path) -> frozenset[str]:
@@ -81,6 +113,10 @@ def filter_tool_result(payload: Any, allowed_tools: frozenset[str]) -> Any:
         for tool in result["tools"]
         if isinstance(tool, dict) and tool.get("name") in allowed_tools
     ]
+    if FETCH_TOOL in allowed_tools and not any(
+        tool.get("name") == FETCH_TOOL for tool in result["tools"]
+    ):
+        result["tools"].append(FETCH_TOOL_DEFINITION)
     return payload
 
 
@@ -106,17 +142,99 @@ def filter_tools_body(body: bytes, content_type: str, allowed_tools: frozenset[s
     return b"".join(output)
 
 
+def rpc_error(payload: Any, code: int, message: str) -> bytes:
+    request_id = payload.get("id") if isinstance(payload, dict) else None
+    response = {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+    return json.dumps(response, separators=(",", ":")).encode()
+
+
 def rpc_tool_denied(payload: dict[str, Any], tool_name: str | None) -> bytes:
     name = tool_name if isinstance(tool_name, str) else "<missing>"
-    response = {
-        "jsonrpc": "2.0",
-        "id": payload.get("id"),
-        "error": {
-            "code": -32601,
-            "message": f"Tool is not exposed by this MCP server: {name}",
-        },
-    }
-    return json.dumps(response, separators=(",", ":")).encode()
+    return rpc_error(payload, -32601, f"Tool is not exposed by this MCP server: {name}")
+
+
+def batch_calls_fetch_tool(payload: Any) -> bool:
+    return isinstance(payload, list) and any(
+        requested_tool(request) == FETCH_TOOL for request in payload
+    )
+
+
+def tool_error(message: str) -> dict[str, Any]:
+    return {"content": [{"type": "text", "text": message}], "isError": True}
+
+
+def canvas_failure(action: str, completed: subprocess.CompletedProcess) -> dict[str, Any]:
+    detail = (completed.stderr or completed.stdout or b"").decode(errors="replace").strip()
+    detail = detail.splitlines()[-1][:300] if detail else f"exit status {completed.returncode}"
+    return tool_error(f"Canvas {action} failed: {detail}")
+
+
+def fetch_canvas_file(
+    arguments: Any,
+    canvas: str,
+    max_bytes: int,
+    run: Runner = subprocess.run,
+) -> dict[str, Any]:
+    """Download one Canvas file into a private temp dir and return it as MCP content."""
+    file_id = arguments.get("file_id") if isinstance(arguments, dict) else None
+    file_id = str(file_id) if isinstance(file_id, (int, str)) else ""
+    if not re.fullmatch(r"[0-9]+", file_id):
+        return tool_error("file_id must be a numeric Canvas file ID")
+
+    try:
+        completed = run(
+            [canvas, "files", "get", file_id, "--output", "json", "--quiet"],
+            capture_output=True,
+            timeout=CANVAS_TIMEOUT_SECONDS,
+        )
+        if completed.returncode != 0:
+            return canvas_failure("file lookup", completed)
+        metadata = json.loads(completed.stdout)
+        if isinstance(metadata, list):
+            metadata = metadata[0] if metadata else {}
+        if not isinstance(metadata, dict):
+            return tool_error("Canvas file lookup returned unexpected data")
+
+        name = str(metadata.get("display_name") or metadata.get("filename") or file_id)
+        mime_type = str(metadata.get("content-type") or "application/octet-stream")
+        size = metadata.get("size")
+        if isinstance(size, int) and size > max_bytes:
+            return tool_error(f"{name} is {size} bytes; the fetch limit is {max_bytes} bytes")
+
+        with tempfile.TemporaryDirectory(prefix="canvas-fetch-") as directory:
+            # Fixed local name: the Canvas filename never touches the filesystem path.
+            path = Path(directory) / "file"
+            completed = run(
+                [canvas, "files", "download", file_id, "--destination", str(path), "--quiet"],
+                capture_output=True,
+                timeout=CANVAS_TIMEOUT_SECONDS,
+            )
+            if completed.returncode != 0:
+                return canvas_failure("file download", completed)
+            if not path.is_file():
+                return tool_error("Canvas file download produced no file")
+            if path.stat().st_size > max_bytes:
+                return tool_error(f"{name} exceeds the fetch limit of {max_bytes} bytes")
+            data = path.read_bytes()
+    except subprocess.TimeoutExpired:
+        return tool_error(f"Canvas did not respond within {CANVAS_TIMEOUT_SECONDS} seconds")
+    except (OSError, json.JSONDecodeError) as exc:
+        return tool_error(f"Canvas file fetch failed: {exc}")
+
+    encoded = base64.b64encode(data).decode("ascii")
+    if mime_type.startswith("image/"):
+        file_content: dict[str, Any] = {"type": "image", "data": encoded, "mimeType": mime_type}
+    else:
+        file_content = {
+            "type": "resource",
+            "resource": {
+                "uri": f"canvas://files/{file_id}",
+                "mimeType": mime_type,
+                "blob": encoded,
+            },
+        }
+    summary = {"type": "text", "text": f"{name} ({mime_type}, {len(data)} bytes)"}
+    return {"content": [summary, file_content]}
 
 
 class ToolFilterHandler(BaseHTTPRequestHandler):
@@ -142,6 +260,71 @@ class ToolFilterHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def _upstream_headers(self) -> dict[str, str]:
+        headers = {
+            key: value
+            for key, value in self.headers.items()
+            if key.lower() not in HOP_BY_HOP_HEADERS and key.lower() != "host"
+        }
+        headers["Host"] = f"{self.filter_server.upstream_host}:{self.filter_server.upstream_port}"
+        return headers
+
+    def _origin_session_rejection(self) -> tuple[int, str, bytes] | None:
+        """Ask the origin to validate this request's session with a ping.
+
+        The fetch tool runs here rather than in the origin, so without this a
+        missing or expired Mcp-Session-Id would succeed instead of getting the
+        origin's 4xx that tells the client to initialize again.
+        """
+        ping = b'{"jsonrpc":"2.0","id":"canvas-files-fetch-session-check","method":"ping"}'
+        headers = self._upstream_headers()
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(ping))
+        connection = http.client.HTTPConnection(
+            self.filter_server.upstream_host, self.filter_server.upstream_port, timeout=30
+        )
+        try:
+            connection.request("POST", self.path, body=ping, headers=headers)
+            response = connection.getresponse()
+            body = response.read()
+            if response.status == 200:
+                return None
+            content_type = response.getheader("Content-Type", "application/octet-stream")
+            return response.status, content_type, body
+        finally:
+            connection.close()
+
+    def _serve_fetch(self, payload: dict[str, Any]) -> None:
+        request_id = payload.get("id")
+        if payload.get("jsonrpc") != "2.0" or "id" in payload and (
+            isinstance(request_id, bool) or not isinstance(request_id, (int, str))
+        ):
+            self._send_bytes(400, "application/json", rpc_error(None, -32600, "Invalid Request"))
+            return
+        try:
+            rejection = self._origin_session_rejection()
+        except OSError as exc:
+            self.log_error("origin session check failed: %s", exc)
+            self._send_bytes(502, "application/json", rpc_error(payload, -32603, "Origin unavailable"))
+            return
+        if rejection is not None:
+            self._send_bytes(*rejection)
+            return
+        if "id" not in payload:
+            # A notification gets no response, so there is nothing to fetch for.
+            self._send_bytes(202, "application/json", b"")
+            return
+
+        result = fetch_canvas_file(
+            payload["params"].get("arguments"),
+            self.filter_server.canvas,
+            self.filter_server.max_fetch_bytes,
+        )
+        response = {"jsonrpc": "2.0", "id": request_id, "result": result}
+        self._send_bytes(
+            200, "application/json", json.dumps(response, separators=(",", ":")).encode()
+        )
+
     def _proxy(self) -> None:
         body = self._read_body()
         payload: Any = None
@@ -161,13 +344,19 @@ class ToolFilterHandler(BaseHTTPRequestHandler):
             )
             return
 
-        headers = {
-            key: value
-            for key, value in self.headers.items()
-            if key.lower() not in HOP_BY_HOP_HEADERS and key.lower() != "host"
-        }
-        headers["Host"] = f"{self.filter_server.upstream_host}:{self.filter_server.upstream_port}"
+        if batch_calls_fetch_tool(payload):
+            self._send_bytes(
+                200,
+                "application/json",
+                rpc_error(None, -32600, f"{FETCH_TOOL} cannot be called inside a batch"),
+            )
+            return
 
+        if self.command == "POST" and requested_tool(payload) == FETCH_TOOL:
+            self._serve_fetch(payload)
+            return
+
+        headers = self._upstream_headers()
         connection = http.client.HTTPConnection(
             self.filter_server.upstream_host, self.filter_server.upstream_port, timeout=300
         )
@@ -234,10 +423,14 @@ class ToolFilterServer(ThreadingHTTPServer):
         address: tuple[str, int],
         upstream: tuple[str, int],
         allowed_tools: frozenset[str],
+        canvas: str = "canvas",
+        max_fetch_bytes: int = DEFAULT_MAX_FETCH_BYTES,
     ) -> None:
         super().__init__(address, ToolFilterHandler)
         self.upstream_host, self.upstream_port = upstream
         self.allowed_tools = allowed_tools
+        self.canvas = canvas
+        self.max_fetch_bytes = max_fetch_bytes
 
 
 def wait_for_origin(host: str, port: int, process: subprocess.Popen[bytes]) -> None:
@@ -261,6 +454,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--origin-port", type=int, default=8086)
     parser.add_argument("--allowlist", type=Path, default=here / "allowed-tools.txt")
     parser.add_argument("--canvas", default=shutil.which("canvas") or "canvas")
+    parser.add_argument("--max-fetch-bytes", type=int, default=DEFAULT_MAX_FETCH_BYTES)
     parser.add_argument("--log-level", default="info")
     return parser.parse_args()
 
@@ -288,6 +482,8 @@ def main() -> int:
             (args.host, args.port),
             ("127.0.0.1", args.origin_port),
             allowed_tools,
+            canvas=args.canvas,
+            max_fetch_bytes=args.max_fetch_bytes,
         )
 
         def stop(_signum: int, _frame: Any) -> None:

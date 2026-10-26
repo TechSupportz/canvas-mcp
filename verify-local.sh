@@ -85,6 +85,19 @@ jq -e '.result != null and .error == null and ((.result.isError // false) == fal
   "$VERIFY_DIR/tool-call.json" >/dev/null
 echo 'PASS: harmless Canvas users/me read request'
 
+# Optional: set VERIFY_FETCH_FILE_ID to a Canvas file you can read. Only the
+# decoded size is checked; the file contents are never printed.
+if [[ -n "${VERIFY_FETCH_FILE_ID:-}" ]]; then
+  post_mcp \
+    "$(jq -nc --arg id "$VERIFY_FETCH_FILE_ID" '{jsonrpc:"2.0",id:4,method:"tools/call",params:{name:"canvas_files_fetch",arguments:{file_id:$id}}}')" \
+    "$VERIFY_DIR/fetch.body" \
+    --header "Mcp-Session-Id: $MCP_SESSION_ID"
+  extract_sse_json "$VERIFY_DIR/fetch.body" > "$VERIFY_DIR/fetch.json"
+  jq -e '(.result.isError // false) == false and (.result.content[1] | (.resource.blob // .data) | length > 0)' \
+    "$VERIFY_DIR/fetch.json" >/dev/null
+  echo "PASS: canvas_files_fetch returned file ${VERIFY_FETCH_FILE_ID} contents"
+fi
+
 if ss -ltnH "sport = :${MCP_PORT}" | awk '{print $4}' | rg -q "^(127\\.0\\.0\\.1|\\[::1\\]):${MCP_PORT}$"; then
   echo "PASS: port ${MCP_PORT} is listening only on loopback"
 else

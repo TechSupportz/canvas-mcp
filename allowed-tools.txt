@@ -15,7 +15,7 @@ canvas_announcements_list
 canvas_announcements_get
 canvas_files_list
 canvas_files_get
-canvas_files_download
+canvas_files_fetch
 canvas_folders_list
 canvas_folders_get
 canvas_folders_resolve-path
