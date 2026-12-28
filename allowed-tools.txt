@@ -19,3 +19,7 @@ canvas_files_fetch
 canvas_folders_list
 canvas_folders_get
 canvas_folders_resolve-path
+canvas_modules_list
+canvas_modules_items_list
+canvas_pages_list
+canvas_pages_get
