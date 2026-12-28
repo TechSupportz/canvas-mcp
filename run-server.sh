@@ -20,4 +20,5 @@ exec "$PYTHON_BIN" "$PROJECT_DIR/mcp_tool_filter.py" \
   --origin-port "${CANVAS_MCP_ORIGIN_PORT:-8086}" \
   --allowlist "${CANVAS_MCP_ALLOWLIST:-$PROJECT_DIR/allowed-tools.txt}" \
   --canvas "$CANVAS_BIN" \
+  --learningx-instance "${CANVAS_MCP_LEARNINGX_INSTANCE:-}" \
   --log-level "${CANVAS_MCP_LOG_LEVEL:-info}"

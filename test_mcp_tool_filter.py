@@ -13,11 +13,12 @@ import mcp_tool_filter
 from mcp_tool_filter import (
     FETCH_TOOL,
     ToolFilterServer,
-    batch_calls_fetch_tool,
+    batch_calls_local_tool,
     disallowed_tool_call,
     fetch_canvas_file,
     filter_tools_body,
     load_allowlist,
+    parse_instances,
     requested_tool,
     rpc_tool_denied,
 )
@@ -90,8 +91,39 @@ class ToolFilterTests(unittest.TestCase):
 
     def test_detects_fetch_tool_in_batch(self):
         call = {"method": "tools/call", "params": {"name": FETCH_TOOL}}
-        self.assertTrue(batch_calls_fetch_tool([{"method": "ping"}, call]))
-        self.assertFalse(batch_calls_fetch_tool(call))
+        self.assertTrue(batch_calls_local_tool([{"method": "ping"}, call]))
+        self.assertFalse(batch_calls_local_tool(call))
+
+
+INSTANCES = {"a": "https://a.example", "b": "https://b.example"}
+
+
+class InstanceTests(unittest.TestCase):
+    def test_parses_config_list_with_default_first(self):
+        listing = (
+            "NAME   URL   DEFAULT   DESCRIPTION\n-----------\n"
+            "b      https://b.example             \n"
+            "a      https://a.example    *        \n\nTotal: 2 instance(s)\n"
+        )
+        self.assertEqual(list(parse_instances(listing).items()), list(INSTANCES.items()))
+
+    def test_describes_instances_only_when_there_is_a_choice(self):
+        tool = {
+            "name": "t",
+            "description": "List.",
+            "inputSchema": {
+                "properties": {"flags": {"properties": {"instance": {"type": "string"}}}}
+            },
+        }
+        body = json.dumps({"result": {"tools": [tool]}}).encode()
+        allowed = frozenset({"t", FETCH_TOOL})
+        listed = json.loads(filter_tools_body(body, "application/json", allowed, INSTANCES))
+        for described in listed["result"]["tools"]:
+            self.assertIn("b (https://b.example)", described["description"])
+        single = json.loads(
+            filter_tools_body(body, "application/json", allowed, {"a": "https://a.example"})
+        )
+        self.assertEqual(single["result"]["tools"], [tool, mcp_tool_filter.FETCH_TOOL_DEFINITION])
 
 
 class FakeCanvas:
@@ -128,6 +160,26 @@ class FetchCanvasFileTests(unittest.TestCase):
         canvas = FakeCanvas({"display_name": "a.png", "content-type": "image/png"}, b"png")
         result = fetch_canvas_file({"file_id": "42"}, "canvas", 1024, run=canvas)
         self.assertEqual(result["content"][1], {"type": "image", "data": "cG5n", "mimeType": "image/png"})
+
+    def test_fetches_from_selected_instance(self):
+        canvas = FakeCanvas(self.pdf)
+        result = fetch_canvas_file(
+            {"file_id": 7, "instance": "b"}, "canvas", 1024, run=canvas, instances=INSTANCES
+        )
+        self.assertEqual(result["content"][1]["resource"]["uri"], "canvas://b/files/7")
+        self.assertEqual(len(canvas.commands), 2)
+        for command in canvas.commands:
+            self.assertEqual(command[-2:], ["--instance", "b"])
+
+    def test_rejects_unconfigured_instance_without_running_canvas(self):
+        canvas = FakeCanvas(self.pdf)
+        for instance in ["nope", "--config=/tmp/x", ["b"], 5]:
+            result = fetch_canvas_file(
+                {"file_id": 7, "instance": instance},
+                "canvas", 1024, run=canvas, instances=INSTANCES,
+            )
+            self.assertTrue(result["isError"])
+        self.assertEqual(canvas.commands, [])
 
     def test_rejects_non_numeric_file_id_without_running_canvas(self):
         canvas = FakeCanvas(self.pdf)

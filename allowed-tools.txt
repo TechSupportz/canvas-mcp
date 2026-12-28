@@ -23,3 +23,11 @@ canvas_modules_list
 canvas_modules_items_list
 canvas_pages_list
 canvas_pages_get
+
+# LearningX add-on (served only while CANVAS_MCP_LEARNINGX_INSTANCE is configured).
+canvas_learningx_weekly_plan
+canvas_learningx_boards_list
+canvas_learningx_posts_list
+canvas_learningx_posts_get
+canvas_learningx_resources_list
+canvas_learningx_files_fetch

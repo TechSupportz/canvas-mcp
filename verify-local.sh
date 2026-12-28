@@ -60,6 +60,11 @@ post_mcp \
 extract_sse_json "$VERIFY_DIR/tools.body" > "$VERIFY_DIR/tools.json"
 EXPECTED_TOOLS="$VERIFY_DIR/expected-tools.txt"
 rg -v '^[[:space:]]*(#|$)' "$SCRIPT_DIR/allowed-tools.txt" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sort > "$EXPECTED_TOOLS"
+# LearningX tools are served only while their Canvas instance is configured.
+LEARNINGX_INSTANCE="${CANVAS_MCP_LEARNINGX_INSTANCE:-$(sed -n 's/^CANVAS_MCP_LEARNINGX_INSTANCE=//p' "$HOME/.config/canvas-mcp/environment" 2>/dev/null || true)}"
+if [[ -z "$LEARNINGX_INSTANCE" ]] || ! canvas config list | awk '{print $1}' | grep -Fxq -- "$LEARNINGX_INSTANCE"; then
+  sed -i '/^canvas_learningx_/d' "$EXPECTED_TOOLS"
+fi
 jq -e --argjson count "$(wc -l < "$EXPECTED_TOOLS")" '.result.tools | type == "array" and length == $count' "$VERIFY_DIR/tools.json" >/dev/null
 jq -e '.result.tools | any(.name == "canvas_users_me")' "$VERIFY_DIR/tools.json" >/dev/null
 jq -r '.result.tools[].name' "$VERIFY_DIR/tools.json" | sort > "$VERIFY_DIR/actual-tools.txt"

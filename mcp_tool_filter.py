@@ -5,7 +5,8 @@ The proxy filters tools/list responses and rejects tools/call requests for tools
 that are not advertised. All other MCP traffic, including session headers and
 long-lived SSE requests, is passed through unchanged.
 
-It also serves one tool of its own, canvas_files_fetch, which returns a Canvas
+It also serves the read-only LearningX tools in learningx.py, when enabled, and
+one tool of its own, canvas_files_fetch, which returns a Canvas
 file's bytes to the MCP client. Canvas's canvas_files_download only writes the
 file onto this machine's disk, which a remote client can never see.
 """
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import http.client
 import json
 from pathlib import Path
@@ -28,6 +30,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
+
+import learningx
 
 
 HOP_BY_HOP_HEADERS = {
@@ -55,12 +59,17 @@ FETCH_TOOL_DEFINITION = {
             "file_id": {
                 "type": ["integer", "string"],
                 "description": "Canvas file ID, e.g. 10478208",
-            }
+            },
+            "instance": {
+                "type": "string",
+                "description": "Configured Canvas instance name; omit for the default",
+            },
         },
         "required": ["file_id"],
     },
     "annotations": {"readOnlyHint": True},
 }
+LOCAL_TOOLS = {FETCH_TOOL: FETCH_TOOL_DEFINITION, **learningx.TOOL_DEFINITIONS}
 DEFAULT_MAX_FETCH_BYTES = 20 * 1024 * 1024
 CANVAS_TIMEOUT_SECONDS = 120
 
@@ -101,7 +110,48 @@ def disallowed_tool_call(
     return None
 
 
-def filter_tool_result(payload: Any, allowed_tools: frozenset[str]) -> Any:
+def parse_instances(listing: str) -> dict[str, str]:
+    """Map instance names to URLs from `canvas config list`, default instance first."""
+    rows = re.findall(r"^(\S+)[ \t]+(https?://\S+)[ \t]*(\*?)", listing, re.MULTILINE)
+    rows.sort(key=lambda row: row[2] != "*")
+    return {name: url for name, url, _default in rows}
+
+
+def load_instances(canvas: str, run: Runner = subprocess.run) -> dict[str, str]:
+    completed = run([canvas, "config", "list"], capture_output=True, timeout=30)
+    if completed.returncode != 0:
+        return {}
+    return parse_instances(completed.stdout.decode(errors="replace"))
+
+
+def describe_instances(tool: dict[str, Any], instances: dict[str, str]) -> dict[str, Any]:
+    """Tell clients which Canvas instances exist; the CLI's own schema does not."""
+    if len(instances) < 2:
+        return tool
+    tool = copy.deepcopy(tool)
+    schema = tool.get("inputSchema") or {}
+    properties = schema.get("properties") or {}
+    flags = (properties.get("flags") or {}).get("properties") or {}
+    target = flags.get("instance") or properties.get("instance")
+    if not isinstance(target, dict):
+        return tool
+    names = [f"{name} ({url})" for name, url in instances.items()]
+    where = "flags.instance" if "instance" in flags else "instance"
+    target["description"] = (
+        f"Canvas instance name: {', '.join(names)}. Defaults to {next(iter(instances))}. "
+        "IDs are only valid on the instance they came from."
+    )
+    tool["description"] = (
+        f"{tool.get('description', '')}\n\nQueries one Canvas instance per call, chosen with "
+        f"{where}: {', '.join(names)}. Defaults to {next(iter(instances))}; "
+        "to cover every school, call once per instance."
+    ).strip()
+    return tool
+
+
+def filter_tool_result(
+    payload: Any, allowed_tools: frozenset[str], instances: dict[str, str] | None = None
+) -> Any:
     """Filter a JSON-RPC tools/list result without changing other responses."""
     if not isinstance(payload, dict):
         return payload
@@ -113,18 +163,28 @@ def filter_tool_result(payload: Any, allowed_tools: frozenset[str]) -> Any:
         for tool in result["tools"]
         if isinstance(tool, dict) and tool.get("name") in allowed_tools
     ]
-    if FETCH_TOOL in allowed_tools and not any(
-        tool.get("name") == FETCH_TOOL for tool in result["tools"]
-    ):
-        result["tools"].append(FETCH_TOOL_DEFINITION)
+    served = {tool.get("name") for tool in result["tools"]}
+    result["tools"] += [
+        definition
+        for name, definition in LOCAL_TOOLS.items()
+        if name in allowed_tools and name not in served
+    ]
+    result["tools"] = [describe_instances(tool, instances or {}) for tool in result["tools"]]
     return payload
 
 
-def filter_tools_body(body: bytes, content_type: str, allowed_tools: frozenset[str]) -> bytes:
+def filter_tools_body(
+    body: bytes,
+    content_type: str,
+    allowed_tools: frozenset[str],
+    instances: dict[str, str] | None = None,
+) -> bytes:
     """Filter either a JSON response or JSON payloads in an SSE response."""
     if "text/event-stream" not in content_type.lower():
         payload = json.loads(body)
-        return json.dumps(filter_tool_result(payload, allowed_tools), separators=(",", ":")).encode()
+        return json.dumps(
+            filter_tool_result(payload, allowed_tools, instances), separators=(",", ":")
+        ).encode()
 
     output: list[bytes] = []
     for line in body.splitlines(keepends=True):
@@ -135,7 +195,7 @@ def filter_tools_body(body: bytes, content_type: str, allowed_tools: frozenset[s
             whitespace = data[: len(data) - len(data.lstrip())]
             payload = json.loads(data.lstrip())
             filtered = json.dumps(
-                filter_tool_result(payload, allowed_tools), separators=(",", ":")
+                filter_tool_result(payload, allowed_tools, instances), separators=(",", ":")
             ).encode()
             line = prefix + b":" + whitespace + filtered + ending
         output.append(line)
@@ -153,9 +213,9 @@ def rpc_tool_denied(payload: dict[str, Any], tool_name: str | None) -> bytes:
     return rpc_error(payload, -32601, f"Tool is not exposed by this MCP server: {name}")
 
 
-def batch_calls_fetch_tool(payload: Any) -> bool:
+def batch_calls_local_tool(payload: Any) -> bool:
     return isinstance(payload, list) and any(
-        requested_tool(request) == FETCH_TOOL for request in payload
+        requested_tool(request) in LOCAL_TOOLS for request in payload
     )
 
 
@@ -174,16 +234,24 @@ def fetch_canvas_file(
     canvas: str,
     max_bytes: int,
     run: Runner = subprocess.run,
+    instances: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Download one Canvas file into a private temp dir and return it as MCP content."""
     file_id = arguments.get("file_id") if isinstance(arguments, dict) else None
     file_id = str(file_id) if isinstance(file_id, (int, str)) else ""
     if not re.fullmatch(r"[0-9]+", file_id):
         return tool_error("file_id must be a numeric Canvas file ID")
+    # Only configured names reach the command line, so this cannot inject an option.
+    instance = arguments.get("instance") or None
+    if instance is not None and (
+        not isinstance(instance, str) or instance not in (instances or {})
+    ):
+        return tool_error(f"instance must be one of: {', '.join(instances or {})}")
+    select = ["--instance", instance] if instance else []
 
     try:
         completed = run(
-            [canvas, "files", "get", file_id, "--output", "json", "--quiet"],
+            [canvas, "files", "get", file_id, "--output", "json", "--quiet", *select],
             capture_output=True,
             timeout=CANVAS_TIMEOUT_SECONDS,
         )
@@ -205,7 +273,7 @@ def fetch_canvas_file(
             # Fixed local name: the Canvas filename never touches the filesystem path.
             path = Path(directory) / "file"
             completed = run(
-                [canvas, "files", "download", file_id, "--destination", str(path), "--quiet"],
+                [canvas, "files", "download", file_id, "--destination", str(path), "--quiet", *select],
                 capture_output=True,
                 timeout=CANVAS_TIMEOUT_SECONDS,
             )
@@ -228,7 +296,7 @@ def fetch_canvas_file(
         file_content = {
             "type": "resource",
             "resource": {
-                "uri": f"canvas://files/{file_id}",
+                "uri": f"canvas://{instance + '/' if instance else ''}files/{file_id}",
                 "mimeType": mime_type,
                 "blob": encoded,
             },
@@ -272,11 +340,11 @@ class ToolFilterHandler(BaseHTTPRequestHandler):
     def _origin_session_rejection(self) -> tuple[int, str, bytes] | None:
         """Ask the origin to validate this request's session with a ping.
 
-        The fetch tool runs here rather than in the origin, so without this a
+        Local tools run here rather than in the origin, so without this a
         missing or expired Mcp-Session-Id would succeed instead of getting the
         origin's 4xx that tells the client to initialize again.
         """
-        ping = b'{"jsonrpc":"2.0","id":"canvas-files-fetch-session-check","method":"ping"}'
+        ping = b'{"jsonrpc":"2.0","id":"local-tool-session-check","method":"ping"}'
         headers = self._upstream_headers()
         headers["Content-Type"] = "application/json"
         headers["Content-Length"] = str(len(ping))
@@ -294,7 +362,19 @@ class ToolFilterHandler(BaseHTTPRequestHandler):
         finally:
             connection.close()
 
-    def _serve_fetch(self, payload: dict[str, Any]) -> None:
+    def _run_local_tool(self, tool: str, arguments: Any) -> dict[str, Any]:
+        if tool != FETCH_TOOL:
+            if self.filter_server.learningx is None:
+                return tool_error("LearningX is not enabled on this server")
+            return self.filter_server.learningx.call(tool, arguments)
+        return fetch_canvas_file(
+            arguments,
+            self.filter_server.canvas,
+            self.filter_server.max_fetch_bytes,
+            instances=self.filter_server.instances,
+        )
+
+    def _serve_local(self, payload: dict[str, Any]) -> None:
         request_id = payload.get("id")
         if payload.get("jsonrpc") != "2.0" or "id" in payload and (
             isinstance(request_id, bool) or not isinstance(request_id, (int, str))
@@ -311,15 +391,12 @@ class ToolFilterHandler(BaseHTTPRequestHandler):
             self._send_bytes(*rejection)
             return
         if "id" not in payload:
-            # A notification gets no response, so there is nothing to fetch for.
+            # A notification gets no response, so there is nothing to run.
             self._send_bytes(202, "application/json", b"")
             return
 
-        result = fetch_canvas_file(
-            payload["params"].get("arguments"),
-            self.filter_server.canvas,
-            self.filter_server.max_fetch_bytes,
-        )
+        params = payload["params"]
+        result = self._run_local_tool(params["name"], params.get("arguments"))
         response = {"jsonrpc": "2.0", "id": request_id, "result": result}
         self._send_bytes(
             200, "application/json", json.dumps(response, separators=(",", ":")).encode()
@@ -344,16 +421,16 @@ class ToolFilterHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if batch_calls_fetch_tool(payload):
+        if batch_calls_local_tool(payload):
             self._send_bytes(
                 200,
                 "application/json",
-                rpc_error(None, -32600, f"{FETCH_TOOL} cannot be called inside a batch"),
+                rpc_error(None, -32600, "Tools served by the proxy cannot be called inside a batch"),
             )
             return
 
-        if self.command == "POST" and requested_tool(payload) == FETCH_TOOL:
-            self._serve_fetch(payload)
+        if self.command == "POST" and requested_tool(payload) in LOCAL_TOOLS:
+            self._serve_local(payload)
             return
 
         headers = self._upstream_headers()
@@ -367,7 +444,10 @@ class ToolFilterHandler(BaseHTTPRequestHandler):
 
             if is_tools_list:
                 filtered_body = filter_tools_body(
-                    response.read(), content_type, self.filter_server.allowed_tools
+                    response.read(),
+                    content_type,
+                    self.filter_server.allowed_tools,
+                    self.filter_server.instances,
                 )
                 self.send_response(response.status, response.reason)
                 for key, value in response.getheaders():
@@ -425,12 +505,16 @@ class ToolFilterServer(ThreadingHTTPServer):
         allowed_tools: frozenset[str],
         canvas: str = "canvas",
         max_fetch_bytes: int = DEFAULT_MAX_FETCH_BYTES,
+        instances: dict[str, str] | None = None,
+        learningx_client: learningx.LearningX | None = None,
     ) -> None:
         super().__init__(address, ToolFilterHandler)
         self.upstream_host, self.upstream_port = upstream
         self.allowed_tools = allowed_tools
         self.canvas = canvas
         self.max_fetch_bytes = max_fetch_bytes
+        self.instances = instances or {}
+        self.learningx = learningx_client
 
 
 def wait_for_origin(host: str, port: int, process: subprocess.Popen[bytes]) -> None:
@@ -455,6 +539,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--allowlist", type=Path, default=here / "allowed-tools.txt")
     parser.add_argument("--canvas", default=shutil.which("canvas") or "canvas")
     parser.add_argument("--max-fetch-bytes", type=int, default=DEFAULT_MAX_FETCH_BYTES)
+    parser.add_argument(
+        "--learningx-instance",
+        default="",
+        help="Canvas instance whose LearningX add-on to serve; ignored if not configured",
+    )
     parser.add_argument("--log-level", default="info")
     return parser.parse_args()
 
@@ -462,6 +551,17 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     allowed_tools = load_allowlist(args.allowlist)
+    instances = load_instances(args.canvas)
+    learningx_client = None
+    if args.learningx_instance in instances:
+        learningx_client = learningx.LearningX(
+            args.canvas,
+            args.learningx_instance,
+            instances[args.learningx_instance],
+            args.max_fetch_bytes,
+        )
+    else:
+        allowed_tools -= learningx.TOOL_DEFINITIONS.keys()
     origin_command = [
         args.canvas,
         "mcp",
@@ -484,6 +584,8 @@ def main() -> int:
             allowed_tools,
             canvas=args.canvas,
             max_fetch_bytes=args.max_fetch_bytes,
+            instances=instances,
+            learningx_client=learningx_client,
         )
 
         def stop(_signum: int, _frame: Any) -> None:

@@ -94,6 +94,7 @@ apply if you run `./run-server.sh` directly.
 | `CANVAS_MCP_PORT` | `8085` | Filter listen port |
 | `CANVAS_MCP_ORIGIN_PORT` | `8086` | Private canvas-cli origin port |
 | `CANVAS_MCP_ALLOWLIST` | `./allowed-tools.txt` | Allowlist path |
+| `CANVAS_MCP_LEARNINGX_INSTANCE` | unset | canvas-cli instance whose LearningX add-on to serve |
 | `CANVAS_MCP_LOG_LEVEL` | `info` | Log level |
 | `PYTHON_BIN` / `CANVAS_BIN` | found on `PATH` | Executable overrides |
 

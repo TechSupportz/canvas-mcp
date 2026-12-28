@@ -28,6 +28,18 @@ resource, images as `image` content — because `canvas_files_download` only wri
 this machine's disk. It cannot be batched, and file IDs must be numeric.
 `VERIFY_FETCH_FILE_ID=<id> ./verify-local.sh` adds a check for it.
 
+With two or more Canvas CLI instances configured, the proxy also rewrites the `tools/list`
+descriptions to name them, because the CLI's schema doesn't. Instances are read once from
+`canvas config list` at startup, so restart the service after adding or removing one.
+`canvas_files_fetch` accepts only those names as `instance`.
+
+`learningx.py` adds read-only `canvas_learningx_*` tools for schools whose course content
+lives in the Xinics LearningX add-on. They are served only if allowlisted *and*
+`CANVAS_MCP_LEARNINGX_INSTANCE` names a configured instance. LearningX has no read-only
+mode, so the module itself is the guard: after the launch it sends only GETs, only to the
+school's own domain, and never launches an attendance tab, reports progress or posts view
+counts. Its API is undocumented; keep launch URLs and tokens out of logs and errors.
+
 The listener binds `127.0.0.1` only. The public edge is a Cloudflare Access application
 configured by hand in the dashboard; nothing in this repo provisions it, so a change here
 cannot be assumed to reach production.
